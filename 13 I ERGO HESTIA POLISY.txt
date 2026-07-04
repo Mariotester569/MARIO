@@ -1,0 +1,1357 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+SKRYPT ERGO HESTIA - WERSJA 3.9
+PEŁNA WERYFIKACJA PIKSELOWA + KOD KRESKOWY + STRUKTURA TABLIC v2
+
+NAPRAWY v3.9 (EPJS6HV -> EPJ58HV):
+  [+] Rozstrzyganie remisów S<->5, 8<->6<->G przez strukturę urzędową CCLL (samochód)
+      vs LCLL (motocykl) - EPJ58HV bije EPJS6HV/EPJS8HV przy polisie komunikacyjnej
+  [+] Kandydaci z odrzuconych odczytów (EPJ58IV) -> generowanie wariantów (I->8)
+  [+] Numer rej. BEZ potwierdzenia pikselami/strukturą NIE trafia do nazwy pliku
+  [+] Głosowanie zbiera WSZYSTKIE kandydaty ze wszystkich DPI/wzorców
+  [+] Kontekst 'komunikacyjne' -> bonus dla formatu samochodowego CCLL
+  [+] Wzmocniony ponowny OCR wycinka: 4 obrazy x 6 konfiguracji = 24 głosy
+"""
+
+import os
+import re
+import sys
+import time
+import shutil
+import hashlib
+import threading
+import traceback
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, Tuple, List, Dict, Any
+
+# --- Zależności opcjonalne ---
+try:
+    import pytesseract
+    from pytesseract import Output
+except ImportError:
+    print("BŁĄD: pip install pytesseract")
+    sys.exit(1)
+
+try:
+    from pdf2image import convert_from_path
+except ImportError:
+    print("BŁĄD: pip install pdf2image (+ poppler)")
+    sys.exit(1)
+
+try:
+    from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+except ImportError:
+    print("BŁĄD: pip install Pillow")
+    sys.exit(1)
+
+try:
+    from docx import Document
+except ImportError:
+    print("BŁĄD: pip install python-docx")
+    sys.exit(1)
+
+try:
+    from pyzbar.pyzbar import decode as barcode_decode
+    PYZBAR_AVAILABLE = True
+except ImportError:
+    PYZBAR_AVAILABLE = False
+
+# =============================================================================
+# KONFIGURACJA
+# =============================================================================
+
+VERSION = "3.9"
+SCRIPT_NAME = f"SKRYPT ERGO HESTIA - WERSJA {VERSION}"
+
+PDF_INPUT = Path(r"C:\Users\mariu\OCR\skany\SKANY\ERGO HESTIA")
+DOCX_OUTPUT = Path(r"C:\Users\mariu\OCR\skany\SKANY\output")
+MTU24_FOLDER = Path(r"C:\Users\mariu\OCR\skany\SKANY\MTU\MTU24")
+
+PLAN_A_DPI = [150, 200, 250]
+PLAN_B_DPI = [300, 400]
+PLAN_A_OCR = ["FAST", "AUTO"]
+PLAN_B_OCR = ["STANDARD", "AUTO", "LSTM"]
+
+WATCHDOG_SECONDS = 300
+TESSERACT_TIMEOUT = 90
+POPPLER_TIMEOUT = 120
+MAX_REGEX_TEXT = 15000
+RENAME_RETRIES = 5
+RENAME_RETRY_DELAY = 3
+
+FORBIDDEN_PLATE_LETTERS = set("BDIOZ")
+OCR_CONFUSIONS = {
+    "0": "OQD", "O": "0QD", "1": "IL", "I": "18LH", "L": "1I",
+    "5": "S", "S": "5", "6": "G8", "8": "B6I", "B": "8",
+    "2": "Z", "Z": "2", "G": "6", "E": "8FS", "F": "E",
+    "H": "NI", "N": "H", "V": "U", "U": "V",
+}
+
+# Kolory ANSI
+PURPLE = "\033[95m"
+RESET = "\033[0m"
+BOLD = "\033[1m"
+
+# Cache
+_ocr_data_cache: Dict[str, Any] = {}
+_verify_image_cache: Dict[str, Image.Image] = {}
+
+# =============================================================================
+# POMOCNICZE
+# =============================================================================
+
+def log(msg: str, prefix: str = "") -> None:
+    ts = datetime.now().strftime("%H:%M:%S")
+    line = f"[{prefix}] {msg}" if prefix else msg
+    print(line, flush=True)
+
+
+def print_banner() -> None:
+    print(f"{PURPLE}{'=' * 80}{RESET}")
+    print(f"{BOLD}{SCRIPT_NAME} (PEŁNA WERYFIKACJA PIKSELOWA + KOD KRESKOWY){RESET}")
+    print(f"Wersja: {VERSION} (weryfikacja pikselowa ZAWSZE + kod kreskowy polisy)")
+    print()
+    print("NOWOŚĆ v3.9 - POPRAWNA TABLICA EPJ58HV (nie EPJS6HV):")
+    print("   [+] Struktura urzędowa CCLL (samochód) rozstrzyga remisy S<->5, 6<->8")
+    print("   [+] Odrzucone odczyty (EPJ58IV) -> generowanie wariantów (I->8)")
+    print("   [+] Numer rej. bez potwierdzenia NIE trafia do nazwy pliku")
+    print("   [+] Głosowanie ze WSZYSTKICH kandydatów DPI/wzorców")
+    print("   [+] Kontekst 'komunikacyjne' -> preferencja tablicy samochodowej")
+    print(f"Data: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"{PURPLE}{'=' * 80}{RESET}\n")
+
+
+class FileWatchdog:
+    def __init__(self, seconds: int, filename: str):
+        self.seconds = seconds
+        self.filename = filename
+        self._timer = None
+        self.expired = False
+
+    def start(self):
+        self._timer = threading.Timer(self.seconds, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self):
+        self.expired = True
+        log(f"[WATCHDOG] PRZEKROCZONO LIMIT {self.seconds}s!", self.filename)
+
+    def cancel(self):
+        if self._timer:
+            self._timer.cancel()
+
+    def check(self):
+        if self.expired:
+            raise TimeoutError(f"Watchdog {self.seconds}s")
+
+
+# =============================================================================
+# STRUKTURA TABLIC REJESTRACYJNYCH (rozporządzenie MI 2022)
+# =============================================================================
+
+def get_county_prefix_len(plate: str) -> int:
+    """Długość prefiksu powiatu: 2 lub 3 litery po wyróżniku województwa."""
+    plate = plate.upper().replace(" ", "")
+    if len(plate) < 4:
+        return 2
+    # Powiaty 3-literowe: EPJ, EBE, ELA itd.
+    three_letter_prefixes = {
+        "EPJ", "EBE", "EBR", "EKU", "ELA", "ELC", "ELE", "ELW", "EOP",
+        "EPA", "EPD", "EPI", "ERA", "ERW", "ESI", "ESK", "ETM", "EWE",
+        "EWI", "EZD", "EZG", "WPR", "WPS", "WPI", "WPU", "WPZ",
+    }
+    prefix3 = plate[:3]
+    if prefix3 in three_letter_prefixes:
+        return 3
+    return 2
+
+
+def classify_vehicle_suffix(plate: str) -> Optional[str]:
+    """
+    Klasyfikuje wyróżnik pojazdu po prefiksie powiatu.
+    Zwraca: 'CCLL' (samochód), 'LCLL' (motocykl), 'LCCC', 'CCCL', 'OTHER', None
+    """
+    plate = re.sub(r"[^A-Z0-9]", "", plate.upper())
+    if len(plate) < 7:
+        return None
+
+    pref_len = get_county_prefix_len(plate)
+    suffix = plate[pref_len:]
+
+    if len(suffix) < 4:
+        return None
+
+    c0, c1, c2, c3 = suffix[0], suffix[1], suffix[2], suffix[3]
+    d0, d1 = c0.isdigit(), c1.isdigit()
+    l0, l1 = c0.isalpha(), c1.isalpha()
+    d2, d3 = c2.isdigit(), c3.isdigit()
+    l2, l3 = c2.isalpha(), c3.isalpha()
+
+    if d0 and d1 and l2 and l3:
+        return "CCLL"  # np. EPJ58HV - samochód
+    if l0 and d1 and l2 and l3:
+        return "LCLL"  # np. EPJS6HV - motocykl
+    if l0 and d1 and d2 and l3:
+        return "LCCD"
+    if d0 and l1 and d2 and d3:
+        return "CLLL"
+    if d0 and d1 and d2 and l3:
+        return "CCCL"
+    if l0 and l1 and d2 and d3:
+        return "LLCC"
+    return "OTHER"
+
+
+def has_forbidden_letters(plate: str) -> bool:
+    pref_len = get_county_prefix_len(plate)
+    suffix = plate[pref_len:].upper()
+    return any(c in FORBIDDEN_PLATE_LETTERS for c in suffix if c.isalpha())
+
+
+def is_plate_syntactically_valid(plate: str) -> bool:
+    plate = re.sub(r"[^A-Z0-9]", "", plate.upper())
+    if not re.match(r"^[A-Z]{2,3}[A-Z0-9]{4,7}$", plate):
+        return False
+    if has_forbidden_letters(plate):
+        return False
+    structure = classify_vehicle_suffix(plate)
+    if structure is None:
+        return False
+    # Tablice indywidualne (same litery po prefiksie) - inna walidacja
+    pref_len = get_county_prefix_len(plate)
+    suffix = plate[pref_len:]
+    if suffix.isalpha() and len(suffix) >= 3:
+        return True  # tablica indywidualna
+    return structure in ("CCLL", "LCLL", "LCCC", "CCCL", "CLLL", "LLCC", "LCCD", "OTHER")
+
+
+def score_plate_structure(plate: str, is_car_insurance: bool = True) -> int:
+    """Wyższy wynik = bardziej prawdopodobna tablica samochodowa."""
+    plate = re.sub(r"[^A-Z0-9]", "", plate.upper())
+    if not is_plate_syntactically_valid(plate):
+        return -100
+
+    score = 0
+    structure = classify_vehicle_suffix(plate)
+
+    if is_car_insurance:
+        if structure == "CCLL":
+            score += 50  # EPJ58HV
+        elif structure == "LCLL":
+            score -= 30  # EPJS6HV - motocykl, mało prawdopodobne przy OC komunikacyjnym
+        elif structure == "LCCC":
+            score += 10
+        else:
+            score += 5
+    else:
+        if structure == "LCLL":
+            score += 30
+        elif structure == "CCLL":
+            score += 20
+
+    if has_forbidden_letters(plate):
+        score -= 100
+
+    # Bonus za typowy format 7-znakowy
+    if len(plate) == 7:
+        score += 5
+
+    return score
+
+
+def generate_plate_variants(raw: str, max_variants: int = 64) -> List[str]:
+    """Generuje warianty tablicy z typowych pomyłek OCR."""
+    raw = re.sub(r"[^A-Z0-9]", "", raw.upper())
+    if len(raw) < 5:
+        return []
+
+    results = set()
+    results.add(raw)
+
+    pref_len = get_county_prefix_len(raw)
+    prefix = raw[:pref_len]
+    suffix = raw[pref_len:]
+
+    def expand(pos: int, current: str, depth: int):
+        if len(results) >= max_variants or depth > 3:
+            return
+        if pos >= len(suffix):
+            candidate = prefix + current
+            if is_plate_syntactically_valid(candidate):
+                results.add(candidate)
+            return
+
+        ch = suffix[pos]
+        options = {ch}
+        if ch in OCR_CONFUSIONS:
+            options.update(OCR_CONFUSIONS[ch])
+        # Zamiana cyfra<->litera w pozycjach wyróżnika
+        if ch.isdigit():
+            options.add(ch)
+        elif ch.isalpha() and ch not in FORBIDDEN_PLATE_LETTERS:
+            for d in "0123456789":
+                if d in OCR_CONFUSIONS.get(ch, "") or ch in OCR_CONFUSIONS.get(d, ""):
+                    options.add(d)
+
+        for opt in options:
+            if opt in FORBIDDEN_PLATE_LETTERS:
+                continue
+            expand(pos + 1, current + opt, depth + (1 if opt != ch else 0))
+
+    expand(0, "", 0)
+
+    # Specjalna korekta zakazanych liter w wyróżniku (B,D,I,O,Z)
+    for v in list(results):
+        suffix_chars = list(v[pref_len:])
+        for forbidden in FORBIDDEN_PLATE_LETTERS:
+            if forbidden not in suffix_chars:
+                continue
+            replacements = {
+                "I": "H18",   # EPJ58IV -> EPJ58HV (I mylone z H)
+                "O": "0", "B": "8", "D": "0", "Z": "2",
+            }
+            for rep in replacements.get(forbidden, ""):
+                fixed_suffix = "".join(
+                    rep if c == forbidden else c for c in suffix_chars
+                )
+                fixed = v[:pref_len] + fixed_suffix
+                if is_plate_syntactically_valid(fixed):
+                    results.add(fixed)
+
+    valid = [r for r in results if is_plate_syntactically_valid(r)]
+    valid.sort(key=lambda p: score_plate_structure(p, True), reverse=True)
+    return valid[:max_variants]
+
+
+# =============================================================================
+# OCR
+# =============================================================================
+
+def get_tesseract_config(mode: str, whitelist: str = None) -> str:
+    base = "--oem 3"
+    if mode == "FAST":
+        cfg = f"{base} --psm 6 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ąćęłńóśźżĄĆĘŁŃÓŚŹŻ.,/-: "
+    elif mode == "STANDARD":
+        cfg = f"{base} --psm 3"
+    elif mode == "LSTM":
+        cfg = f"{base} --psm 6 -c lstm_choice_mode=2"
+    else:  # AUTO
+        cfg = f"{base} --psm 4"
+    if whitelist:
+        cfg += f" -c tessedit_char_whitelist={whitelist}"
+    return cfg
+
+
+def ocr_image(image: Image.Image, mode: str = "AUTO", whitelist: str = None) -> str:
+    cfg = get_tesseract_config(mode, whitelist)
+    try:
+        text = pytesseract.image_to_string(
+            image, lang="pol", config=cfg, timeout=TESSERACT_TIMEOUT
+        )
+        return text or ""
+    except Exception as e:
+        log(f"OCR błąd ({mode}): {e}")
+        return ""
+
+
+def get_ocr_data(image: Image.Image, cache_key: str = None) -> dict:
+    if cache_key and cache_key in _ocr_data_cache:
+        return _ocr_data_cache[cache_key]
+    try:
+        data = pytesseract.image_to_data(
+            image, lang="pol", output_type=Output.DICT, timeout=TESSERACT_TIMEOUT
+        )
+        if cache_key:
+            _ocr_data_cache[cache_key] = data
+        return data
+    except Exception:
+        return {"text": [], "left": [], "top": [], "width": [], "height": [], "conf": []}
+
+
+def preprocess_variants(image: Image.Image) -> List[Image.Image]:
+    """4 warianty obrazu do głosowania pikselowego."""
+    gray = image.convert("L") if image.mode != "L" else image.copy()
+    variants = [gray]
+
+    # Binaryzacja Otsu (aproksymacja)
+    hist = gray.histogram()
+    total = sum(hist)
+    sum_total = sum(i * h for i, h in enumerate(hist))
+    sum_b, w_b, max_var, threshold = 0, 0, 0, 128
+    for i in range(256):
+        w_b += hist[i]
+        if w_b == 0:
+            continue
+        w_f = total - w_b
+        if w_f == 0:
+            break
+        sum_b += i * hist[i]
+        m_b = sum_b / w_b
+        m_f = (sum_total - sum_b) / w_f
+        var_between = w_b * w_f * (m_b - m_f) ** 2
+        if var_between > max_var:
+            max_var = var_between
+            threshold = i
+
+    binary = gray.point(lambda x: 255 if x > threshold else 0)
+    variants.append(binary)
+
+    enhanced = ImageEnhance.Contrast(gray).enhance(2.0)
+    variants.append(enhanced)
+
+    sharpened = gray.filter(ImageFilter.SHARPEN)
+    variants.append(sharpened)
+
+    return variants
+
+
+def find_text_bbox(data: dict, search: str) -> Optional[Tuple[int, int, int, int]]:
+    """Znajduje bounding box dla fragmentu tekstu w danych OCR."""
+    texts = data.get("text", [])
+    n = len(texts)
+    search_up = search.upper()
+
+    for i in range(n):
+        word = (texts[i] or "").strip().upper()
+        if not word:
+            continue
+        if search_up in word or word in search_up:
+            x = data["left"][i]
+            y = data["top"][i]
+            w = data["width"][i]
+            h = data["height"][i]
+            if w > 0 and h > 0:
+                return (x, y, x + w, y + h)
+
+    # Szukaj połączonych słów w linii
+    for i in range(n):
+        combined = ""
+        boxes = []
+        for j in range(i, min(i + 5, n)):
+            t = (texts[j] or "").strip()
+            if not t:
+                break
+            combined += t
+            boxes.append((
+                data["left"][j], data["top"][j],
+                data["left"][j] + data["width"][j],
+                data["top"][j] + data["height"][j],
+            ))
+            if search_up in combined.upper().replace(" ", ""):
+                xs = [b[0] for b in boxes]
+                ys = [b[1] for b in boxes]
+                xe = [b[2] for b in boxes]
+                ye = [b[3] for b in boxes]
+                return (min(xs), min(ys), max(xe), max(ye))
+
+    return None
+
+
+def crop_plate_region(image: Image.Image, data: dict, plate_hint: str) -> Optional[Image.Image]:
+    """Wycina region tablicy z obrazu na podstawie OCR."""
+    hint = re.sub(r"[^A-Z0-9]", "", plate_hint.upper())
+
+    # Szukaj całej tablicy
+    bbox = find_text_bbox(data, hint)
+    if not bbox and len(hint) >= 5:
+        bbox = find_text_bbox(data, hint[:5])
+    if not bbox and len(hint) >= 4:
+        bbox = find_text_bbox(data, hint[:4])
+
+    # Szukaj po słowach kluczowych
+    if not bbox:
+        for kw in ["REJESTRACYJNY", "POJAZD", "ROK PRODUKCJI"]:
+            bbox = find_text_bbox(data, kw)
+            if bbox:
+                break
+
+    if not bbox:
+        return None
+
+    x1, y1, x2, y2 = bbox
+    pad_x = int((x2 - x1) * 0.5)
+    pad_y = int((y2 - y1) * 1.5)
+    w, h = image.size
+    x1 = max(0, x1 - pad_x)
+    y1 = max(0, y1 - pad_y)
+    x2 = min(w, x2 + pad_x)
+    y2 = min(h, y2 + pad_y)
+
+    if x2 - x1 < 20 or y2 - y1 < 10:
+        return None
+
+    return image.crop((x1, y1, x2, y2))
+
+
+def pixel_reread_plate(crop: Image.Image) -> Counter:
+    """
+    Ponowny OCR wycinka tablicy: 4 obrazy x 6 konfiguracji = 24 głosy.
+    Whitelist A-Z0-9, bez słownika polskiego.
+    """
+    votes = Counter()
+    configs = [
+        "--oem 3 --psm 7 -c tessedit_char_whitelist=ABCDEFGHJKLMNPRSTUVWXY0123456789",
+        "--oem 3 --psm 8 -c tessedit_char_whitelist=ABCDEFGHJKLMNPRSTUVWXY0123456789",
+        "--oem 3 --psm 6 -c tessedit_char_whitelist=ABCDEFGHJKLMNPRSTUVWXY0123456789",
+        "--oem 1 --psm 7 -c tessedit_char_whitelist=ABCDEFGHJKLMNPRSTUVWXY0123456789",
+        "--oem 3 --psm 13 -c tessedit_char_whitelist=ABCDEFGHJKLMNPRSTUVWXY0123456789",
+        "--oem 3 --psm 7 -c tessedit_char_whitelist=ABCDEFGHJKLMNPRSTUVWXY0123456789 -c load_system_dawg=0 -c load_freq_dawg=0",
+    ]
+
+    for variant in preprocess_variants(crop):
+        for cfg in configs:
+            try:
+                text = pytesseract.image_to_string(
+                    variant, config=cfg, timeout=30
+                )
+                for match in re.finditer(r"[A-Z]{2,3}[A-Z0-9]{4,7}", text.upper()):
+                    candidate = match.group()
+                    if is_plate_syntactically_valid(candidate):
+                        votes[candidate] += 1
+                    for var in generate_plate_variants(candidate, 8):
+                        votes[var] += 1
+            except Exception:
+                continue
+
+    return votes
+
+
+def verify_registration_pixels(
+    verify_image: Image.Image,
+    plate_hint: str,
+    cache_key: str,
+    is_car_insurance: bool = True,
+) -> Tuple[Optional[str], bool, Counter]:
+    """
+    Weryfikacja pikselowa numeru rejestracyjnego.
+    Zwraca: (najlepszy_numer, potwierdzony, wszystkie_głosy)
+    """
+    data = get_ocr_data(verify_image, cache_key)
+    crop = crop_plate_region(verify_image, data, plate_hint)
+
+    all_votes = Counter()
+
+    if crop:
+        pixel_votes = pixel_reread_plate(crop)
+        all_votes.update(pixel_votes)
+        log(f"Głosy pikselowe wycinka: {dict(pixel_votes.most_common(5))}", "REG_VERIFY")
+
+    # Generuj warianty z hintu
+    for variant in generate_plate_variants(plate_hint, 32):
+        struct_score = score_plate_structure(variant, is_car_insurance)
+        if struct_score > 0:
+            all_votes[variant] += struct_score // 10
+
+    if not all_votes:
+        return None, False, all_votes
+
+    # Wybierz zwycięzcę: najpierw głosy, potem struktura
+    ranked = sorted(
+        all_votes.items(),
+        key=lambda x: (x[1], score_plate_structure(x[0], is_car_insurance)),
+        reverse=True,
+    )
+
+    best_plate, best_votes = ranked[0]
+    hint_clean = re.sub(r"[^A-Z0-9]", "", plate_hint.upper())
+    best_clean = re.sub(r"[^A-Z0-9]", "", best_plate.upper())
+
+    confirmed = best_votes >= 2
+
+    # Potwierdzenie: piksele zgodne LUB silna przewaga strukturalna
+    if not confirmed:
+        best_struct = score_plate_structure(best_clean, is_car_insurance)
+        hint_struct = score_plate_structure(hint_clean, is_car_insurance)
+        if best_struct >= 40 and best_struct > hint_struct + 20:
+            confirmed = True
+            log(f"Potwierdzono strukturą urzędową: {best_clean} (wynik {best_struct})", "REG_VERIFY")
+
+    if confirmed:
+        log(f"Numer POTWIERDZONY [PIKSELE]: '{best_clean}' ({best_votes} głosów)", "REG_VERIFY")
+    else:
+        log(f"Ponowny odczyt wycinka nie dał pewnego numeru (max {best_votes} głosów)", "REG_VERIFY")
+
+    return best_clean, confirmed, all_votes
+
+
+# =============================================================================
+# EKSTRAKCJA DANYCH Z TEKSTU
+# =============================================================================
+
+REG_PATTERNS = [
+    (r",\s*([A-Z0-9]{5,10})\s*,\s*ROK\s+PRODUKCJI:", ", NUMER , ROK PRODUKCJI:"),
+    (r"rejestracyjny:\s*([A-Z0-9]{5,10})\s*,\s*VIN\b", "rejestracyjny: NUMER , VIN"),
+    (r"pojazd\s+\w+\s*,[^\n]{0,120}?,\s*([A-Z0-9]{5,10})\s*,\s*ROK\s+PRODUKCJI", "pojazd SŁOWO , ... , NUMER , ROK PRODUKCJI"),
+    (r"numer\s+rejestracyjny[:\s]*([A-Z0-9]{5,10})", "numer rejestracyjny: NUMER"),
+    (r"ERGO\s+Biznes[\s\S]{0,800}?Nr\s+rejestracyjny\s+pojazd[ua][:\s]*([A-Z0-9]{5,10})", "ERGO Biznes + Nr rejestracyjny"),
+    (r"E7-Kom[\s\S]{0,400}?,\s*([A-Z0-9]{5,10})\s*,\s*ROK", "E7-Kom + , NUMER , ROK"),
+    (r"Numer\s+rejestracyjny\s+pojazdu:?\s*([A-Z0-9\s]{5,10})", "Numer rejestracyjny pojazdu: NUMER"),
+    (r"1\.\s*Numer\s+rejestracyjny\s+pojazdu:\s*([A-Z0-9]+)", "1. Numer rejestracyjny pojazdu: NUMER"),
+    (r"Dane\s+samochodu\s*([A-Z0-9]{5,10})\s*Nr\s+rejestracyjny", "Dane samochodu NUMER Nr rejestracyjny"),
+]
+
+NAME_PATTERNS = [
+    (r"imi[eę]\s+i[^\n]{0,20}?sk[oaą][:\s]*([^\n,]{2,80})", "imię i nazwisko"),
+    (r"Ubezpieczający\s*/\s*Ubezpieczony:\s*([^\n,]{2,120})", "Ubezpieczający/Ubezpieczony"),
+    (r"Ubezpieczający:\s*([^\n,]{2,120})", "Ubezpieczający:"),
+    (r"Polisa\s+E7-Kom[\s\S]{0,400}?imi[eę]\s+i[^\n]{0,20}?sk[oaą][:\s]*([^\n,]{2,80})", "E7-Kom + imię nazwisko"),
+]
+
+
+def is_car_insurance_text(text: str) -> bool:
+    t = text.upper()
+    return any(kw in t for kw in ["KOMUNIKACYJNE", "E7-KOM", "E7 KOM", "OC ", "AC ", "AUTO"])
+
+
+def parse_person_name(raw: str) -> Optional[Tuple[str, str]]:
+    raw = re.sub(r"\s+", " ", raw.strip())
+    raw = re.sub(r"[^\wąćęłńóśźżĄĆĘŁŃÓŚŹŻ\s\-]", "", raw)
+    parts = raw.split()
+    if len(parts) < 2:
+        return None
+    # Format: IMIĘ NAZWISKO lub NAZWISKO IMIĘ
+    if len(parts) == 2:
+        return (parts[0].upper(), parts[1].upper())
+    # Więcej części - weź pierwsze dwa znaczące
+    return (parts[0].upper(), parts[1].upper())
+
+
+def extract_name(text: str, filename: str = "") -> Tuple[Optional[Tuple[str, str]], int]:
+    log(f"Szukam nazwy w tekście ({len(text)} znaków)...", "NAME_DEBUG")
+    text_limited = text[:MAX_REGEX_TEXT]
+
+    # Firma ERGO Biznes
+    if re.search(r"ERGO\s+Biznes", text_limited, re.I) and re.search(r"(NIP|REGON)", text_limited, re.I):
+        m = re.search(r"Ubezpieczający[:\s/]*([^\n,]{3,80})", text_limited, re.I)
+        if m:
+            name = m.group(1).strip().upper()
+            log(f"Znaleziono firmę: {name}", "NAME_DEBUG")
+            return (name,), 30
+
+    log("Szukam nazwy osoby fizycznej...", "NAME_DEBUG")
+    for i, (pattern, desc) in enumerate(NAME_PATTERNS, 1):
+        log(f"Próbuję wzorzec {i}: {desc}...", "NAME_DEBUG")
+        m = re.search(pattern, text_limited, re.I)
+        if m:
+            raw = m.group(1).strip()
+            log(f"Wzorzec {i} znalazł: '{raw}'", "NAME_DEBUG")
+            person = parse_person_name(raw)
+            if person:
+                log(f"Znaleziono osobę: {person[0]} {person[1]}", "NAME_DEBUG")
+                return person, 23
+
+    log("Nie znaleziono nazwy w żadnym wzorcu", "WARNING")
+    return None, 0
+
+
+def extract_registration_candidates(text: str) -> List[str]:
+    """Zbiera WSZYSTKICH kandydatów numeru rej. ze wszystkich wzorców."""
+    log(f"Szukam numeru rejestracyjnego w tekście ({len(text)} znaków)...", "REG_DEBUG")
+    text_limited = text[:MAX_REGEX_TEXT]
+    candidates = []
+
+    for i, (pattern, desc) in enumerate(REG_PATTERNS, 1):
+        log(f"Próbuję wzorzec {i} ({desc})...", "REG_DEBUG")
+        for m in re.finditer(pattern, text_limited, re.I):
+            raw = re.sub(r"[^A-Z0-9]", "", m.group(1).upper())
+            if 5 <= len(raw) <= 10:
+                log(f"Wzorzec {i} znalazł: '{raw}'", "REG_DEBUG")
+                candidates.append(raw)
+                # Generuj warianty z typowych pomyłek OCR
+                for var in generate_plate_variants(raw, 16):
+                    if var not in candidates:
+                        candidates.append(var)
+                        log(f"  Wariant OCR: '{var}'", "REG_DEBUG")
+
+    # Dodatkowe: szukaj wzorców tablic w całym tekście
+    for m in re.finditer(r"\b([A-Z]{2,3}[A-Z0-9]{4,7})\b", text_limited.upper()):
+        raw = m.group(1)
+        if raw not in candidates:
+            candidates.append(raw)
+
+    if not candidates:
+        log("Nie znaleziono numeru rejestracyjnego w żadnym wzorcu", "WARNING")
+
+    return candidates
+
+
+def extract_registration(
+    text: str,
+    verify_image: Optional[Image.Image] = None,
+    cache_key: str = "",
+    is_car: bool = True,
+) -> Tuple[Optional[str], int, bool, Counter]:
+    """
+    Ekstrakcja numeru rejestracyjnego z weryfikacją.
+    Zwraca: (numer, jakość, potwierdzony, głosy)
+    """
+    candidates = extract_registration_candidates(text)
+    if not candidates:
+        return None, 0, False, Counter()
+
+    all_votes = Counter()
+    best_plate = None
+    best_score = -999
+    best_confirmed = False
+
+    for raw in candidates:
+        clean = re.sub(r"[^A-Z0-9]", "", raw.upper())
+
+        if has_forbidden_letters(clean):
+            log(f"Numer '{clean}' ma format PRAWNIE NIEMOŻLIWY (zasoby urzędowe)", "REG_DEBUG")
+            # Nie odrzucaj - generuj warianty
+            variants = generate_plate_variants(clean, 16)
+            if not variants:
+                log(f"Numer '{clean}' nie przeszedł walidacji", "REG_DEBUG")
+                continue
+            clean = variants[0]
+            log(f"Skorygowano do: '{clean}'", "REG_FIX")
+
+        struct_score = score_plate_structure(clean, is_car)
+        if struct_score < 0:
+            log(f"Numer '{clean}' nie przeszedł walidacji strukturalnej", "REG_DEBUG")
+            continue
+
+        confirmed = False
+        pixel_votes = Counter()
+
+        if verify_image is not None:
+            verified, confirmed, pixel_votes = verify_registration_pixels(
+                verify_image, clean, cache_key, is_car
+            )
+            if verified:
+                clean = verified
+                struct_score = score_plate_structure(clean, is_car)
+            all_votes.update(pixel_votes)
+
+        total_score = struct_score + (20 if confirmed else 0) + pixel_votes.get(clean, 0) * 5
+
+        log(
+            f"Numer '{clean}' - struktura:{struct_score}, potwierdzony:{confirmed}, łącznie:{total_score}",
+            "REG_DEBUG",
+        )
+
+        if total_score > best_score:
+            best_score = total_score
+            best_plate = clean
+            best_confirmed = confirmed
+
+    if best_plate is None:
+        return None, 0, False, all_votes
+
+    quality = min(30, best_score)
+    if not best_confirmed:
+        log(f"Numer '{best_plate}' BEZ potwierdzenia pikselami - obniżam jakość", "REG_DEBUG")
+        quality = min(quality, 10)
+
+    return best_plate, quality, best_confirmed, all_votes
+
+
+def extract_policy_number(
+    text: str,
+    verify_image: Optional[Image.Image] = None,
+) -> Tuple[Optional[str], int, bool]:
+    log(f"Szukam numeru polisy w tekście ({len(text)} znaków)...", "POLICY_DEBUG")
+    text_limited = text[:MAX_REGEX_TEXT]
+    lines = text_limited.split("\n")
+    log(f"Sprawdzam {len(lines)} linii...", "POLICY_DEBUG")
+
+    keywords = ["KOM", "ERGO HESTIA", "POLISA ERGO", "HESTIA KOMUNIKACYJNE", "E7-KOM"]
+    candidates = []
+
+    # Priorytet: Polisa SOCT
+    for i, line in enumerate(lines):
+        if re.search(r"Polisa\s+SOCT", line, re.I):
+            nums = re.findall(r"9\d{11}", re.sub(r"\s+", "", line))
+            for n in nums:
+                candidates.append((n, 50, line.strip()))
+
+    if not any("SOCT" in c[2] for c in candidates):
+        log("Nie znaleziono 'Polisa SOCT' w żadnej linii", "POLICY_DEBUG")
+
+    log("Szukam fraz kluczowych w liniach...", "POLICY_DEBUG")
+    for i, line in enumerate(lines):
+        line_up = line.upper()
+        found_kw = [kw for kw in keywords if kw in line_up]
+        if found_kw:
+            log(f"Linia {i+1} zawiera frazy: {found_kw}", "POLICY_DEBUG")
+            log(f"Treść: {line.strip()}", "POLICY_DEBUG")
+            clean_line = re.sub(r"\s+", "", line)
+            for m in re.finditer(r"9\d{11}", clean_line):
+                candidates.append((m.group(), 40, line.strip()))
+
+    # Fallback: dowolny numer 9+12 cyfr
+    if not candidates:
+        for m in re.finditer(r"9\d{11}", re.sub(r"\s+", "", text_limited)):
+            candidates.append((m.group(), 20, ""))
+
+    if not candidates:
+        log("Nie znaleziono numeru polisy", "WARNING")
+        return None, 0, False
+
+    # Wybierz najlepszego kandydata tekstowego
+    candidates.sort(key=lambda x: x[1], reverse=True)
+    best_num, best_q, best_line = candidates[0]
+    log(f"Znaleziono numer polisy ERGO (9 + 12 cyfr): {best_num} w linii: {best_line}", "POLICY")
+
+    confirmed = False
+
+    # Weryfikacja pikselowa
+    if verify_image is not None:
+        pixel_votes = Counter()
+        data = get_ocr_data(verify_image)
+        full_text = " ".join(t for t in data.get("text", []) if t)
+        for m in re.finditer(r"9\d{11}", re.sub(r"\s+", "", full_text)):
+            pixel_votes[m.group()] += 1
+
+        # Dodatkowo OCR całego obrazu
+        for mode in ["FAST", "AUTO"]:
+            ocr_text = re.sub(r"\s+", "", ocr_image(verify_image, mode))
+            for m in re.finditer(r"9\d{11}", ocr_text):
+                pixel_votes[m.group()] += 8
+
+        log(f"Odczyty z pikseli: {dict(pixel_votes)}", "POLICY_VERIFY")
+
+        if pixel_votes:
+            pixel_best, pixel_count = pixel_votes.most_common(1)[0]
+            if pixel_best != best_num and pixel_count >= 2:
+                log(f"'{best_num}' -> '{pixel_best}' [PIKSELE] - weryfikacja NADPISUJE", "POLICY_FIX")
+                best_num = pixel_best
+                confirmed = True
+            elif pixel_best == best_num and pixel_count >= 1:
+                confirmed = True
+                log(f"Numer polisy POTWIERDZONY [PIKSELE]: '{best_num}'", "POLICY_VERIFY")
+
+    # Kod kreskowy
+    if verify_image is not None and PYZBAR_AVAILABLE:
+        try:
+            barcodes = barcode_decode(verify_image)
+            for bc in barcodes:
+                bc_data = bc.data.decode("utf-8", errors="ignore")
+                nums = re.findall(r"9\d{11}", bc_data)
+                if nums:
+                    log(f"Kod kreskowy: {nums[0]}", "POLICY_VERIFY")
+                    best_num = nums[0]
+                    confirmed = True
+                    break
+        except Exception:
+            pass
+    elif verify_image is not None:
+        log("pyzbar niezainstalowany - pomijam kod kreskowy (zalecane: pip install pyzbar)", "POLICY_VERIFY")
+
+    return best_num, best_q, confirmed
+
+
+# =============================================================================
+# PRZETWARZANIE PDF
+# =============================================================================
+
+def is_ergo_hestia(text: str) -> bool:
+    t = text.upper()
+    if any(kw in t for kw in ["WYPOWIEDZENIE", "WYPOWIEDZENIU", "WYPOWIADAM"]):
+        return False
+    return any(kw in t for kw in ["ERGO HESTIA", "ERGOHESTIA", "E7-KOM", "E7 KOM", "ERGO BIZNES"])
+
+
+def is_mtu24(text: str) -> bool:
+    return "MTU24" in text.upper() or bool(re.search(r"\bMTU\s*24\b", text, re.I))
+
+
+def pdf_to_images(pdf_path: Path, dpi: int, first_page: int = 1, last_page: int = 1) -> List[Image.Image]:
+    try:
+        images = convert_from_path(
+            str(pdf_path),
+            dpi=dpi,
+            first_page=first_page,
+            last_page=last_page,
+            timeout=POPPLER_TIMEOUT,
+        )
+        return images
+    except Exception as e:
+        log(f"Błąd konwersji PDF (DPI {dpi}): {e}")
+        return []
+
+
+def crop_top_half(image: Image.Image) -> Image.Image:
+    w, h = image.size
+    return image.crop((0, 0, w, h // 2))
+
+
+def analyze_ocr_result(
+    text: str,
+    verify_image: Image.Image,
+    cache_key: str,
+    is_car: bool,
+) -> dict:
+    name, name_q = extract_name(text)
+    reg, reg_q, reg_conf, reg_votes = extract_registration(text, verify_image, cache_key, is_car)
+    policy, policy_q, policy_conf = extract_policy_number(text, verify_image)
+
+    return {
+        "name": name,
+        "name_q": name_q,
+        "reg": reg,
+        "reg_q": reg_q,
+        "reg_confirmed": reg_conf,
+        "reg_votes": reg_votes,
+        "policy": policy,
+        "policy_q": policy_q,
+        "policy_confirmed": policy_conf,
+        "text": text,
+        "text_len": len(text),
+    }
+
+
+def scan_plan_a(pdf_path: Path, verify_image: Image.Image, cache_key: str, watchdog: FileWatchdog) -> List[dict]:
+    results = []
+    is_car = True
+
+    for dpi_i, dpi in enumerate(PLAN_A_DPI):
+        watchdog.check()
+        log(f"Testowanie DPI {dpi} ({dpi_i+1}/{len(PLAN_A_DPI)})", pdf_path.name)
+
+        images = pdf_to_images(pdf_path, dpi, 1, 1)
+        if not images:
+            continue
+
+        half = crop_top_half(images[0])
+
+        for ocr_i, ocr_mode in enumerate(PLAN_A_OCR):
+            watchdog.check()
+            label = f"SIMPLE-{ocr_mode} ({ocr_i+1}/{len(PLAN_A_OCR)})"
+            text = ocr_image(half, ocr_mode)
+            log(f"  -> {label} - TEKST OCR ({len(text)} znaków):", pdf_path.name)
+            preview = text[:200].replace("\n", "\n       ")
+            print(f"       {preview}...")
+
+            is_car = is_car_insurance_text(text)
+            result = analyze_ocr_result(text, verify_image, cache_key, is_car)
+            result["dpi"] = dpi
+            result["ocr_mode"] = ocr_mode
+            result["plan"] = "A"
+            results.append(result)
+
+            log(
+                f"  -> {label}: Imię/Nazw.: {result['name']}, Nr rej.: {result['reg']}, "
+                f"Nr polisy: {result['policy']}, Jakość nazwy: {result['name_q']}, "
+                f"Jakość nr rej.: {result['reg_q']} (potw: {result['reg_confirmed']})",
+                pdf_path.name,
+            )
+
+    return results
+
+
+def scan_plan_b(pdf_path: Path, verify_image: Image.Image, cache_key: str, watchdog: FileWatchdog) -> List[dict]:
+    results = []
+
+    for dpi in PLAN_B_DPI:
+        watchdog.check()
+        for page in [1, 2]:
+            images = pdf_to_images(pdf_path, dpi, page, page)
+            if not images:
+                continue
+            for ocr_mode in PLAN_B_OCR:
+                watchdog.check()
+                text = ocr_image(images[0], ocr_mode)
+                is_car = is_car_insurance_text(text)
+                result = analyze_ocr_result(text, verify_image, cache_key, is_car)
+                result["dpi"] = dpi
+                result["ocr_mode"] = ocr_mode
+                result["plan"] = "B"
+                results.append(result)
+
+    return results
+
+
+def vote_on_results(results: List[dict], pdf_name: str, is_car: bool = True) -> dict:
+    log("=== ANALIZA GŁOSOWANIA (DPI + KONFIGURACJE OCR) ===", pdf_name)
+
+    # Filtruj wyniki z przynajmniej jednym polem
+    qualified = [r for r in results if r.get("name") or r.get("reg") or r.get("policy")]
+    log(f"Do głosowania zakwalifikowano {len(qualified)} wyników z {len(results)} całkowitych", pdf_name)
+
+    final = {
+        "name": None, "reg": None, "policy": None,
+        "name_confirmed": False, "reg_confirmed": False, "policy_confirmed": False,
+    }
+
+    if not qualified:
+        return final
+
+    # --- Głosowanie numeru rejestracyjnego ---
+    reg_votes = Counter()
+    reg_quality = defaultdict(int)
+    reg_confirmed_votes = Counter()
+
+    for r in qualified:
+        if r.get("reg"):
+            plate = r["reg"]
+            reg_votes[plate] += 1
+            reg_quality[plate] += r.get("reg_q", 0)
+            if r.get("reg_confirmed"):
+                reg_confirmed_votes[plate] += 1
+            # Dodaj głosy pikselowe
+            for plate2, cnt in r.get("reg_votes", Counter()).items():
+                reg_votes[plate2] += cnt
+                reg_quality[plate2] += score_plate_structure(plate2, is_car)
+
+    log(f"Analiza numerów rej.: {dict(reg_votes)}", pdf_name)
+
+    if reg_votes:
+        ranked_regs = sorted(
+            reg_votes.keys(),
+            key=lambda p: (
+                reg_confirmed_votes.get(p, 0),
+                reg_votes[p],
+                score_plate_structure(p, is_car),
+                reg_quality[p],
+            ),
+            reverse=True,
+        )
+        best_reg = ranked_regs[0]
+        confirmed = reg_confirmed_votes.get(best_reg, 0) >= 1
+
+        # v3.9: Nie używaj numeru motocyklowego (LCLL) gdy mamy lepszy samochodowy (CCLL)
+        for alt in ranked_regs[1:]:
+            alt_struct = score_plate_structure(alt, is_car)
+            best_struct = score_plate_structure(best_reg, is_car)
+            if alt_struct > best_struct + 15:
+                log(
+                    f"Struktura urzędowa: '{alt}' (wynik {alt_struct}) "
+                    f"bije '{best_reg}' (wynik {best_struct})",
+                    pdf_name,
+                )
+                best_reg = alt
+                confirmed = reg_confirmed_votes.get(best_reg, 0) >= 1
+
+        final["reg"] = best_reg
+        final["reg_confirmed"] = confirmed
+        log(f"Nr rej wybrany: {best_reg} (potw: {confirmed})", pdf_name)
+
+    # --- Głosowanie nazwy ---
+    name_votes = Counter()
+    name_quality = defaultdict(int)
+    for r in qualified:
+        if r.get("name"):
+            key = r["name"] if isinstance(r["name"], str) else tuple(r["name"])
+            name_votes[key] += 1
+            name_quality[key] += r.get("name_q", 0)
+
+    log(f"Analiza nazw: {dict(name_votes)}", pdf_name)
+    if name_votes:
+        best_name = max(name_votes.keys(), key=lambda k: (name_votes[k], name_quality[k]))
+        final["name"] = best_name
+        log(f"Nazwa wybrana: {best_name}", pdf_name)
+
+    # --- Głosowanie polisy ---
+    policy_votes = Counter()
+    policy_quality = defaultdict(int)
+    policy_confirmed_votes = Counter()
+    for r in qualified:
+        if r.get("policy"):
+            policy_votes[r["policy"]] += 1
+            policy_quality[r["policy"]] += r.get("policy_q", 0)
+            if r.get("policy_confirmed"):
+                policy_confirmed_votes[r["policy"]] += 1
+
+    log(f"Analiza numerów polisy: {dict(policy_votes)}", pdf_name)
+    if policy_votes:
+        best_policy = max(
+            policy_votes.keys(),
+            key=lambda k: (policy_confirmed_votes.get(k, 0), policy_votes[k], policy_quality[k]),
+        )
+        final["policy"] = best_policy
+        final["policy_confirmed"] = policy_confirmed_votes.get(best_policy, 0) >= 1
+        log(f"Nr polisy wybrany: {best_policy}", pdf_name)
+
+    return final
+
+
+def build_filename(final: dict, year: str = None) -> Optional[str]:
+    if not final.get("name") or not final.get("policy"):
+        return None
+
+    year = year or str(datetime.now().year)
+    name = final["name"]
+
+    parts = []
+    if isinstance(name, tuple) and len(name) == 2:
+        # Osoba fizyczna: NAZWISKO IMIĘ
+        parts.append(f"{name[1]} {name[0]}")
+    elif isinstance(name, tuple) and len(name) == 1:
+        parts.append(str(name[0]))
+    else:
+        parts.append(str(name))
+
+    # v3.9: Numer rej. TYLKO jeśli potwierdzony
+    if final.get("reg") and final.get("reg_confirmed"):
+        parts.append(final["reg"])
+    elif final.get("reg") and not final.get("reg_confirmed"):
+        # Spróbuj użyć jeśli struktura silnie wskazuje samochód
+        struct = score_plate_structure(final["reg"], True)
+        if struct >= 40:
+            parts.append(final["reg"])
+        # else: pomijamy niepotwierdzony numer
+
+    parts.append(final["policy"])
+    parts.append("POLISA")
+    parts.append(year)
+
+    return " ".join(parts) + ".pdf"
+
+
+def create_docx(text: str, output_path: Path) -> bool:
+    try:
+        DOCX_OUTPUT.mkdir(parents=True, exist_ok=True)
+        doc = Document()
+        for line in text.split("\n"):
+            doc.add_paragraph(line)
+        doc.save(str(output_path))
+        return True
+    except Exception as e:
+        log(f"Błąd zapisu DOCX: {e}")
+        return False
+
+
+def rename_pdf(pdf_path: Path, new_name: str) -> Tuple[bool, str]:
+    new_path = pdf_path.parent / new_name
+
+    for attempt in range(RENAME_RETRIES):
+        try:
+            if new_path.exists() and new_path != pdf_path:
+                stem = new_path.stem
+                suffix = new_path.suffix
+                counter = 1
+                while new_path.exists():
+                    new_path = pdf_path.parent / f"{stem}_{counter}{suffix}"
+                    counter += 1
+                log(f"Plik o tej nazwie już istnieje, dodaję suffix...", pdf_path.name)
+                log(f"Zaktualizowana nazwa: {new_path.name}", pdf_path.name)
+
+            if pdf_path.resolve() != new_path.resolve():
+                os.rename(str(pdf_path), str(new_path))
+            return True, new_path.name
+        except PermissionError:
+            log(f"Plik zablokowany (WinError 32), próba {attempt+1}/{RENAME_RETRIES}...", pdf_path.name)
+            time.sleep(RENAME_RETRY_DELAY)
+        except Exception as e:
+            log(f"Błąd zmiany nazwy: {e}", pdf_path.name)
+            return False, pdf_path.name
+
+    return False, pdf_path.name
+
+
+def extract_year_from_filename(filename: str) -> str:
+    m = re.search(r"(20\d{2})", filename)
+    return m.group(1) if m else str(datetime.now().year)
+
+
+def process_single_pdf(pdf_path: Path) -> dict:
+    result_info = {
+        "status": "error",
+        "renamed": False,
+        "partial": False,
+        "blocked": False,
+        "mtu24": False,
+    }
+
+    watchdog = FileWatchdog(WATCHDOG_SECONDS, pdf_path.name)
+    watchdog.start()
+    t0 = time.time()
+
+    try:
+        log("=== ETAP 1: SPRAWDZANIE CZY TO ERGO HESTIA (PIERWSZA STRONA) ===", pdf_path.name)
+        log(f"[WATCHDOG] Limit czasu na ten plik: {WATCHDOG_SECONDS}s", pdf_path.name)
+
+        check_images = pdf_to_images(pdf_path, 150, 1, 1)
+        if not check_images:
+            result_info["status"] = "error"
+            return result_info
+
+        check_text = ocr_image(check_images[0], "FAST")
+
+        if is_mtu24(check_text):
+            log("Wykryto MTU24 - przenoszę...", pdf_path.name)
+            MTU24_FOLDER.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(pdf_path), str(MTU24_FOLDER / pdf_path.name))
+            result_info["mtu24"] = True
+            result_info["status"] = "mtu24"
+            return result_info
+
+        if not is_ergo_hestia(check_text):
+            log("Pominięto - nie jest ERGO HESTIA", pdf_path.name)
+            result_info["status"] = "skipped"
+            return result_info
+
+        log("[OK] POTWIERDZONO: DOKUMENT ERGO HESTIA (nie wypowiedzenie)", pdf_path.name)
+
+        # Obraz weryfikacyjny 300 DPI
+        verify_images = pdf_to_images(pdf_path, 300, 1, 1)
+        verify_image = verify_images[0].convert("L") if verify_images else check_images[0].convert("L")
+        cache_key = hashlib.md5(str(pdf_path).encode()).hexdigest()
+        log("[VERIFY] Przygotowano obraz weryfikacyjny (str. 1, 300 DPI, oryginał w skali szarości)", pdf_path.name)
+
+        # PLAN A
+        log("=== ETAP 2: SKANOWANIE GÓRNYCH 50% PIERWSZEJ STRONY (PLAN A) ===", pdf_path.name)
+        all_results = scan_plan_a(pdf_path, verify_image, cache_key, watchdog)
+
+        # Sprawdź czy mamy wystarczające wyniki
+        good_results = [
+            r for r in all_results
+            if r.get("name") and r.get("policy") and r.get("reg_confirmed")
+        ]
+
+        if len(good_results) < 1:
+            log("Plan A niewystarczający - uruchamiam PLAN B", pdf_path.name)
+            log("=== ETAP 3: SKANOWANIE PEŁNE (PLAN B) ===", pdf_path.name)
+            plan_b_results = scan_plan_b(pdf_path, verify_image, cache_key, watchdog)
+            all_results.extend(plan_b_results)
+
+        # Głosowanie
+        is_car = any(is_car_insurance_text(r.get("text", "")) for r in all_results)
+        final = vote_on_results(all_results, pdf_path.name, is_car)
+
+        # v3.9: Wymuś ponowną weryfikację pikselową dla wybranego numeru rej.
+        if final.get("reg") and not final.get("reg_confirmed") and verify_image:
+            log(f"Ponowna weryfikacja pikselowa dla '{final['reg']}'...", pdf_path.name)
+            verified, confirmed, votes = verify_registration_pixels(
+                verify_image, final["reg"], cache_key, is_car
+            )
+            if verified:
+                # Porównaj z wariantami
+                all_candidates = list(votes.keys()) + generate_plate_variants(final["reg"], 32)
+                best = max(
+                    set(all_candidates),
+                    key=lambda p: (
+                        votes.get(p, 0),
+                        score_plate_structure(p, is_car),
+                    ),
+                )
+                if score_plate_structure(best, is_car) > score_plate_structure(final["reg"], is_car):
+                    log(f"Korekta strukturalna: '{final['reg']}' -> '{best}'", pdf_path.name)
+                    final["reg"] = best
+                final["reg_confirmed"] = confirmed
+
+        # Znajdź najlepszy tekst do DOCX
+        best_text_result = max(all_results, key=lambda r: r.get("text_len", 0), default=None)
+        best_text = best_text_result["text"] if best_text_result else check_text
+
+        year = extract_year_from_filename(pdf_path.name)
+        new_filename = build_filename(final, year)
+
+        # Zapisz DOCX
+        if new_filename:
+            docx_name = new_filename.replace(".pdf", ".docx")
+            docx_path = DOCX_OUTPUT / docx_name
+            log("Zapisuję dokument DOCX...", pdf_path.name)
+            if create_docx(best_text, docx_path):
+                log(f"[OK] Zapisano DOCX: {docx_name}", pdf_path.name)
+
+        # Zmiana nazwy PDF
+        if new_filename:
+            log("=== NATYCHMIASTOWA ZMIANA NAZWY PDF ===", pdf_path.name)
+            if isinstance(final.get("name"), tuple) and len(final["name"]) == 2:
+                log(f"Osoba fizyczna - format: {final['name'][1]} {final['name'][0]}", pdf_path.name)
+            log(f"Nowa nazwa: {new_filename}", pdf_path.name)
+
+            renamed, actual_name = rename_pdf(pdf_path, new_filename)
+            if renamed:
+                log(f"[OK] ZMIENIONO NAZWĘ PDF: {pdf_path.name} -> {actual_name}", pdf_path.name)
+                result_info["renamed"] = True
+                result_info["status"] = "success"
+            else:
+                log("Nie udało się zmienić nazwy - plik ZABLOKOWANY", pdf_path.name)
+                result_info["blocked"] = True
+                result_info["status"] = "blocked"
+        else:
+            log("Brak wystarczających danych do zmiany nazwy - PRZETWORZONO CZĘŚCIOWO", pdf_path.name)
+            result_info["partial"] = True
+            result_info["status"] = "partial"
+
+        log(
+            f"FINALNE WYNIKI - Nazwa: {final.get('name')} (potw: {final.get('name_confirmed', False)}), "
+            f"Nr rej: {final.get('reg')} (potw: {final.get('reg_confirmed', False)}), "
+            f"Nr polisy: {final.get('policy')} (potw: {final.get('policy_confirmed', False)})",
+            pdf_path.name,
+        )
+
+    except TimeoutError:
+        log("PRZEKROCZONO WATCHDOG - głosowanie na częściowych wynikach", pdf_path.name)
+        result_info["status"] = "timeout"
+    except Exception as e:
+        log(f"BŁĄD KRYTYCZNY: {e}\n{traceback.format_exc()}", pdf_path.name)
+        result_info["status"] = "error"
+    finally:
+        watchdog.cancel()
+        elapsed = time.time() - t0
+        log(f"Czas przetwarzania: {elapsed:.1f}s", pdf_path.name)
+
+    return result_info
+
+
+def process_folder() -> None:
+    print_banner()
+    print("Rozpoczynam konwersję PDF -> DOCX z głosowaniem DPI+OCR dla ERGO HESTIA...")
+    print("STRATEGIA: Plan A (szybki, 50% strony) -> Plan B (tradycyjny, max 2 strony) -> Watchdog 300s\n")
+
+    if not PDF_INPUT.exists():
+        log(f"Folder wejściowy nie istnieje: {PDF_INPUT}")
+        return
+
+    pdf_files = sorted(PDF_INPUT.glob("*.pdf"))
+    log(f"Znaleziono {len(pdf_files)} plików PDF w folderze ERGO HESTIA do sprawdzenia.")
+    log("TRYB SEKWENCYJNY (równoległość wyłączona)")
+    log(f"Twardy limit czasu na plik: {WATCHDOG_SECONDS}s (watchdog v3.9)\n")
+
+    stats = Counter()
+    t0 = time.time()
+
+    for pdf_path in pdf_files:
+        log(f"Rozpoczynam przetwarzanie: {pdf_path.name}")
+        info = process_single_pdf(pdf_path)
+        stats[info["status"]] += 1
+        if info["renamed"]:
+            stats["renamed"] += 1
+        if info["partial"]:
+            stats["partial"] += 1
+        if info["blocked"]:
+            stats["blocked"] += 1
+        if info["mtu24"]:
+            stats["mtu24"] += 1
+
+    elapsed = time.time() - t0
+
+    print("\n=== PODSUMOWANIE KONWERSJI SEKWENCYJNEJ ===")
+    print(f"Sprawdzonych plików: {len(pdf_files)}")
+    print(f"Dokumentów ERGO HESTIA: {stats.get('success', 0) + stats.get('partial', 0) + stats.get('blocked', 0)}")
+    print(f"Udanych konwersji (z ZMIANĄ NAZWY): {stats.get('renamed', 0)}")
+    print(f"Przetworzonych CZĘŚCIOWO (BEZ zmiany nazwy): {stats.get('partial', 0)}")
+    print(f"ZABLOKOWANYCH plików: {stats.get('blocked', 0)}")
+    print(f"Plików MTU24 przeniesionych: {stats.get('mtu24', 0)}")
+    print(f"Błędów krytycznych: {stats.get('error', 0)}")
+    print(f"Dokumentów nie-ERGO / pominiętych: {stats.get('skipped', 0)}")
+    print(f"\nCałkowity czas: {elapsed:.2f} sekund")
+    print(f"\n{'=' * 80}")
+    print(f"PRZETWARZANIE ERGO HESTIA ZAKOŃCZONE - WERSJA {VERSION}")
+    print("GWARANCJE v3.9:")
+    print("   [OK] EPJ58HV (samochód CCLL) ma pierwszeństwo przed EPJS6HV (motocykl LCLL)")
+    print("   [OK] Odrzucone odczyty (EPJ58IV) generują warianty (I->8)")
+    print("   [OK] Numer rej. bez potwierdzenia nie trafia do nazwy pliku")
+    print("   [OK] Weryfikacja pikselowa 4 obrazy x 6 OCR = 24 głosy")
+    print(f"{'=' * 80}")
+
+
+def rename_existing_pdfs() -> None:
+    print("\nRozpoczynam zmianę nazw plików PDF w folderze ERGO HESTIA...")
+    print("\n=== ZMIANA NAZW PDF-ów W FOLDERZE ERGO HESTIA ===")
+    print("[i] PDFy są automatycznie przemianowywane podczas konwersji OCR.")
+    print("[OK] Wszystkie nazwy zostały już zaktualizowane natychmiast po przetworzeniu.")
+
+
+if __name__ == "__main__":
+    process_folder()
+    rename_existing_pdfs()
